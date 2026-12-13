@@ -21,7 +21,7 @@ Per-axis support: [Compatibility matrix](README.md#compatibility-matrix). EP run
 
 ## EP layer
 
-`EPInkling2MoELayer` (`halo/distributed/expert_parallel/families/inkling2.py`) claims `Inkling2SparseMoeBlock` / `model_type: inkling2`, `inkling2_text`. It is the group-limited template at one group with no shared expert. The router logits run in fp32 even when a loader cast the router weight to the run dtype. The expert combine is the module's own `Inkling2SoftcappedSwiGLU`, so the two softcaps stay in the EP path.
+`EPInkling2MoELayer` (`halo/distributed/expert_parallel/families/inkling2.py`) claims `Inkling2SparseMoeBlock` / `model_type: inkling2`, `inkling2_text`. It is the group-limited template at one group with no shared expert. The router logits run in fp32 even when a loader cast the router weight to the run dtype. The expert combine is the module's own `Inkling2SoftcappedSwiGLU`, so the two softcaps stay in the EP path. Over a contiguous bf16 `[gate | up]` at a width and caps `EXACT_SHAPES` lists (Inkling-2-Mini's 1152 and Inkling 2's 2304, caps 4 and 25) it runs as one Triton kernel per direction (`halo/kernels/softcapped_swiglu.py`), which keeps each fp32 rounding of the module's forward and of its autograd backward; any other operand, and `HALO_FUSED_GLU=0`, runs the module. `tests/gpu/kernels/test_softcapped_swiglu.py` compares the two bit for bit.
 
 bf16 experts take the base fused-GLU storage, gather and sharded merge. That includes ETP (`tests/gpu/parallelism/ep/test_ep_family_vs_reference.py --family inkling2_text --expert-tp-size 2`, registered as EP+ETP on 4 GPUs).
 
@@ -58,7 +58,7 @@ The banks take no gradient. Expert adapters take each bank's logical `[E, K, N]`
 
 Attention adapters (the `linear` inside `q_proj`, `k_proj`, `v_proj`, `relative_position_bias` and `o_proj`) train under PEFT; expert adapters train as native grouped adapters ([PEFT](../optimization/peft.md#moe-models--expert-targets-and-full-trained-modules)). On the release both are frozen-bank LoRA. On tiny models `tests/gpu/trainers/lora/test_lora_merged_save_resume.py --family inkling2_text` runs bf16 expert and mixed adapters at ep1 and ep2 through a merged save and an exact resume, and checks that ep2 × cp2 is refused.
 
-Liger covers the weighted RMSNorm (Gemma casting mode) and the cross-entropy. The MLP and head stay eager: the softcapped SwiGLU has no fused kernel, and the head's softcap and vocab cut are the family's declared head transform (`Inkling2HeadTransform`, `halo/models/head_transform.py`), which offline GRPO's chunked log-prob sweep also applies.
+Liger covers the weighted RMSNorm (Gemma casting mode) and the cross-entropy. It has no softcapped SwiGLU, which the EP layer runs on Halo's own kernels ([EP layer](#ep-layer)). The head stays eager: its softcap and vocab cut are the family's declared head transform (`Inkling2HeadTransform`, `halo/models/head_transform.py`), which offline GRPO's chunked log-prob sweep also applies.
 
 ### Adapters saved on 1.3.0rc2
 
@@ -175,6 +175,8 @@ transformers writes every Mini class as a copy of Inkling 2's, so a patch on an 
 The DAPO-Math run below ran without gradient checkpointing on the decoder layers, so its forward and backward time is not a checkpointed run's. The examples' runs ran with it, TRL's default for GRPO.
 
 Each frozen bank dequantizes in one [fused Triton kernel](../optimization/low-precision-moe-kernels.md#frozen-expert-banks), bit-identical to the eager block-scale path: a 16-expert `[4608, 4608]` NVFP4 bank takes 0.69 ms against 11.2 ms eager on one B300.
+
+The fused softcapped SwiGLU ([EP layer](#ep-layer)) was measured on the reference row `inkling2-mini-sft-lora-1gpu` on one RTX PRO 6000 Blackwell: 25 steps, seed 42, 3 repeats a side, against the commit before the kernels. It reaches 1,814.2 tokens/s/GPU against 1,557.9, the geometric mean over the 7 points that fit (gain 1.1645, all 7 outside noise). The speedups are 1.062 at 1k tokens batch 1 and 1.138 to 1.197 from 1k tokens at batch 8 through 8k tokens batch 1. Peak allocated memory is the same at every point. Rows of 16k and 32k tokens run out of memory at batch 1 on either side.
 
 One full-attention layer at Inkling-2-Small's shape (48 query and 8 KV heads of 128, relative extent 1024), 8,192 tokens in bf16, forward and backward on one B300: `inkling2_relative_flex` takes 41 ms at a 2.6 GiB peak, eager 166 ms at 61 GiB (`tests/gpu/models/test_inkling2_relative_flex.py`). A padded batch makes one kernel call per row: 4 rows of 2,048 tokens take 18 ms and 8 rows of 1,024 tokens 18 ms at a 2.0 GiB peak.
 
